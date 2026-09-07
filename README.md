@@ -1,3 +1,7 @@
+
+![PyPI Version](https://img.shields.io/pypi/v/tob2toa)
+[![DOI](https://zenodo.org/badge/DOI/{10.5281/zenodo.22650866}.svg)](https://doi.org/10.5281/zenodo.22650866)
+
 # tob2toa
 
 A Python utility to convert Campbell Scientific TOB3 binary data files to TOA5 ASCII format.
