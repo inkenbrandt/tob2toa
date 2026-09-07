@@ -47,14 +47,17 @@ docs = [
 ]
 
 [project.urls]
-Repository = "https://github.com/paultgriffiths/tob2toa"
-Issues = "https://github.com/paultgriffiths/tob2toa/issues"
+Repository = "https://github.com/inkenbrandt/tob2toa"
+Issues = "https://github.com/inkenbrandt/tob2toa/issues"
 
 [tool.setuptools]
-packages = ["tob2toa"]
+include-package-data = true
 
 [tool.setuptools.package-dir]
-tob2toa = "src/tob2toa"
+"" = "src"
+
+[tool.setuptools.packages.find]
+where = ["src"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
