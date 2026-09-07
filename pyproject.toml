@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tob2toa"
-version = "0.3.0"
+version = "0.4.0"
 description = "Converts binary Campbell Scientific TOB files to TOA format"
 readme = "README.md"
 license = { text = "MIT" }
