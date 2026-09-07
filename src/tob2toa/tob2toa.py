@@ -25,14 +25,15 @@ If no output path is given, one is generated automatically:
     TOA5_<station>_<table>_<reccount>_<first_timestamp>.dat
 """
 
-import struct
 import csv
+import glob
 import io
 import math
-import sys
 import os
-import glob
+import struct
+import sys
 from datetime import datetime, timedelta
+
 import pandas as pd
 
 # Base epoch for Campbell Scientific timestamps
