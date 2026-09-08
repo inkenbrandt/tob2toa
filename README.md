@@ -1,6 +1,6 @@
 
 ![PyPI Version](https://img.shields.io/pypi/v/tob2toa)
-[![DOI](https://zenodo.org/badge/DOI/{10.5281/zenodo.22650866}.svg)](https://doi.org/10.5281/zenodo.22650866)
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.22650866.svg)](https://doi.org/10.5281/zenodo.22650866)
 
 # tob2toa
 
