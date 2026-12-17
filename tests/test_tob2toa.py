@@ -9,8 +9,11 @@ from tob2toa.tob2toa import (
     _format_timestamp,
     _get_interval_seconds,
     parse_header,
+    convert_tob3,
     convert_tob3_to_toa5,
     tob3_to_dataframe,
+    tob3_to_duckdb,
+    tob3_to_polars,
     combine_tob3_files,
 )
 
@@ -385,3 +388,110 @@ def test_wrapped_ring_buffer_multirecord_and_sentinels(tmp_path):
     assert math.isnan(df.iloc[3]["L4"])
     assert math.isnan(df.iloc[3]["I2"])
     assert df.iloc[5]["S6"] == "abcdef"
+
+
+def test_tob3_to_polars(tmp_path):
+    from datetime import datetime
+    import polars as pl
+
+    base_sec = int((datetime(2023, 1, 1) - datetime(1990, 1, 1)).total_seconds())
+    f = tmp_path / "pl_test.dat"
+    _make_tob3_file(f, base_sec, start_recno=1, n_records=6)
+
+    df = tob3_to_polars(str(f))
+    assert isinstance(df, pl.DataFrame)
+    assert df.columns == ["TIMESTAMP", "RECORD", "Temp", "Press"]
+    assert df.shape == (6, 4)
+    assert df.schema["TIMESTAMP"] == pl.Datetime("us")
+    assert df.schema["RECORD"] == pl.Int64
+    assert df.schema["Temp"] == pl.Float32
+    assert df["TIMESTAMP"][0] == datetime(2023, 1, 1, 0, 0, 0)
+    assert df["TIMESTAMP"][-1] == datetime(2023, 1, 1, 0, 0, 5)
+    assert df["RECORD"].to_list() == [1, 2, 3, 4, 5, 6]
+
+    df_str = tob3_to_polars(str(f), parse_timestamps=False)
+    assert df_str.schema["TIMESTAMP"] == pl.String
+    assert df_str["TIMESTAMP"][0] == "2023-01-01 00:00:00"
+
+
+def test_convert_tob3_formats(tmp_path):
+    from datetime import datetime
+    import sqlite3
+    import polars as pl
+
+    base_sec = int((datetime(2023, 1, 1) - datetime(1990, 1, 1)).total_seconds())
+    src = tmp_path / "sample.dat"
+    _make_tob3_file(src, base_sec, start_recno=1, n_records=6)
+
+    # Parquet (auto-named via format)
+    pq_out = convert_tob3(str(src), output_format="parquet", verbose=False)
+    assert pq_out.endswith(".parquet")
+    assert pl.read_parquet(pq_out).shape == (6, 4)
+
+    # Arrow IPC / Feather
+    ipc_out = tmp_path / "sample.feather"
+    convert_tob3(str(src), str(ipc_out), verbose=False)
+    assert pl.read_ipc(str(ipc_out)).shape == (6, 4)
+
+    # CSV
+    csv_out = tmp_path / "sample.csv"
+    convert_tob3(str(src), str(csv_out), verbose=False)
+    assert pl.read_csv(str(csv_out)).shape == (6, 4)
+
+    # NDJSON
+    ndjson_out = tmp_path / "sample.ndjson"
+    convert_tob3(str(src), str(ndjson_out), verbose=False)
+    assert pl.read_ndjson(str(ndjson_out)).shape == (6, 4)
+
+    # SQLite
+    db_out = tmp_path / "sample.sqlite"
+    convert_tob3(str(src), str(db_out), verbose=False)
+    conn = sqlite3.connect(str(db_out))
+    count = conn.execute("SELECT COUNT(*) FROM MainTable").fetchone()[0]
+    conn.close()
+    assert count == 6
+
+
+def test_combine_tob3_files_ipc_and_ndjson(tmp_path):
+    from datetime import datetime
+    import polars as pl
+
+    base_sec = int((datetime(2023, 1, 1) - datetime(1990, 1, 1)).total_seconds())
+    _make_tob3_file(tmp_path / "file1.dat", base_sec, start_recno=1, n_records=6)
+    _make_tob3_file(tmp_path / "file2.dat", base_sec + 6, start_recno=7, n_records=6)
+
+    ipc_out = tmp_path / "combined.ipc"
+    combine_tob3_files(str(tmp_path), str(ipc_out), verbose=False)
+    assert pl.read_ipc(str(ipc_out)).shape == (12, 4)
+
+    ndjson_out = tmp_path / "combined.jsonl"
+    combine_tob3_files(str(tmp_path), str(ndjson_out), verbose=False)
+    assert pl.read_ndjson(str(ndjson_out)).shape == (12, 4)
+
+
+def test_tob3_to_duckdb(tmp_path):
+    from datetime import datetime
+
+    base_sec = int((datetime(2023, 1, 1) - datetime(1990, 1, 1)).total_seconds())
+    f1 = tmp_path / "file1.dat"
+    f2 = tmp_path / "file2.dat"
+    _make_tob3_file(f1, base_sec, start_recno=1, n_records=6)
+    _make_tob3_file(f2, base_sec + 6, start_recno=7, n_records=6)
+
+    try:
+        import duckdb  # noqa: F401
+    except ImportError:
+        with pytest.raises(ImportError, match="duckdb is required"):
+            tob3_to_duckdb(str(tmp_path), ":memory:", verbose=False)
+        return
+
+    conn = tob3_to_duckdb(str(tmp_path), ":memory:", verbose=False)
+    try:
+        assert conn.execute("SELECT COUNT(*) FROM MainTable").fetchone()[0] == 12
+    finally:
+        conn.close()
+
+    db_path = tmp_path / "out.duckdb"
+    res = tob3_to_duckdb([str(f1), str(f2)], str(db_path), verbose=False)
+    assert res == str(db_path)
+    assert db_path.exists()

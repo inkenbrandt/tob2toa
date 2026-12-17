@@ -37,6 +37,8 @@ from operator import itemgetter
 
 # Base epoch for Campbell Scientific timestamps
 CSI_EPOCH = datetime(1990, 1, 1)
+# Microseconds between Unix epoch (1970-01-01) and CSI_EPOCH (1990-01-01)
+_CSI_EPOCH_UNIX_US = 631_152_000_000_000
 
 # Sub-second ticks per second by TOB3 time resolution string
 _TICKS_PER_SEC = {
@@ -45,6 +47,58 @@ _TICKS_PER_SEC = {
     "SecUsec": 1_000_000,
     "Sec10Usec": 100_000,
     "Sec10Msec": 100,
+}
+
+# Microseconds per subsecond tick by TOB3 time resolution string
+_US_PER_TICK = {
+    "Sec100Usec": 100,
+    "SecMsec": 1_000,
+    "SecUsec": 1,
+    "Sec10Usec": 10,
+    "Sec10Msec": 10_000,
+}
+
+# Format inference and alias tables for efficient export formats
+_EXT_TO_FORMAT = {
+    ".dat": "toa5",
+    ".toa5": "toa5",
+    ".parquet": "parquet",
+    ".pq": "parquet",
+    ".ipc": "ipc",
+    ".feather": "ipc",
+    ".arrow": "ipc",
+    ".duckdb": "duckdb",
+    ".sqlite": "sqlite",
+    ".sqlite3": "sqlite",
+    ".db": "sqlite",
+    ".csv": "csv",
+    ".ndjson": "ndjson",
+    ".jsonl": "ndjson",
+}
+
+_FORMAT_ALIASES = {
+    "toa5": "toa5",
+    "parquet": "parquet",
+    "pq": "parquet",
+    "ipc": "ipc",
+    "feather": "ipc",
+    "arrow": "ipc",
+    "duckdb": "duckdb",
+    "sqlite": "sqlite",
+    "sqlite3": "sqlite",
+    "csv": "csv",
+    "ndjson": "ndjson",
+    "jsonl": "ndjson",
+}
+
+_FORMAT_DEFAULT_EXT = {
+    "toa5": ".dat",
+    "parquet": ".parquet",
+    "ipc": ".ipc",
+    "duckdb": ".duckdb",
+    "sqlite": ".sqlite",
+    "csv": ".csv",
+    "ndjson": ".ndjson",
 }
 
 # Field kind constants for pre-compiled record schemas
@@ -849,19 +903,460 @@ def toa5_to_pandas(file_path):
     return df, header
 
 
-def combine_tob3_files(input_path, output_path, output_format=None, table_name=None, deduplicate=True, verbose=True):
-    """Combine multiple TOB3 files from a directory into a single SQLite, DuckDB, or Parquet file.
+def _read_header_from_file(file_path):
+    """Read and parse only the 6-line TOB3 header without loading the whole file."""
+    with open(file_path, "rb") as fh:
+        buf = fh.read(8192)
+        while buf.count(b"\r\n") < 6:
+            more = fh.read(8192)
+            if not more:
+                break
+            buf += more
+    return parse_header(buf)
+
+
+def _resolve_output_format(output_path, output_format, *, allow_toa5=True):
+    """Normalize or infer an output format string from output_path/output_format."""
+    valid_formats = (
+        ("toa5", "parquet", "ipc", "duckdb", "sqlite", "csv", "ndjson")
+        if allow_toa5
+        else ("parquet", "ipc", "duckdb", "sqlite", "csv", "ndjson")
+    )
+
+    if output_format is None:
+        if output_path is None:
+            return "toa5" if allow_toa5 else None
+        ext = os.path.splitext(str(output_path))[1].lower()
+        fmt = _EXT_TO_FORMAT.get(ext)
+        if fmt is None or (not allow_toa5 and fmt == "toa5"):
+            raise ValueError(
+                f"Cannot infer output format from extension {ext!r}. "
+                f"Set output_format to one of: {', '.join(valid_formats)}."
+            )
+        return fmt
+
+    fmt = _FORMAT_ALIASES.get(output_format.lower())
+    if fmt is None or (not allow_toa5 and fmt == "toa5"):
+        raise ValueError(
+            f"Unknown output_format {output_format!r}; use one of: {', '.join(valid_formats)}"
+        )
+    return fmt
+
+
+def _import_polars():
+    try:
+        import polars as pl
+    except ImportError as exc:
+        raise ImportError(
+            "polars is required for Polars/Parquet/IPC output. Install it with: pip install polars"
+        ) from exc
+    return pl
+
+
+def _import_duckdb():
+    try:
+        import duckdb
+    except ImportError as exc:
+        raise ImportError(
+            "duckdb is required for DuckDB output. Install it with: pip install duckdb"
+        ) from exc
+    return duckdb
+
+
+def _write_polars_sqlite(df, output_path, table_name, if_exists="replace"):
+    """Write a Polars DataFrame to a SQLite database using stdlib sqlite3."""
+    import sqlite3
+
+    pl = _import_polars()
+
+    # Format Datetime columns to ISO-8601 strings for clean SQLite storage
+    exprs = []
+    for col_name, dtype in zip(df.columns, df.dtypes):
+        if dtype == pl.Datetime or isinstance(dtype, pl.Datetime):
+            exprs.append(pl.col(col_name).dt.to_string("%Y-%m-%d %H:%M:%S%.f"))
+        else:
+            exprs.append(pl.col(col_name))
+    out_df = df.select(exprs) if exprs else df
+
+    col_defs = []
+    for col_name, dtype in zip(out_df.columns, out_df.dtypes):
+        if dtype.is_integer():
+            sql_type = "INTEGER"
+        elif dtype.is_float():
+            sql_type = "REAL"
+        else:
+            sql_type = "TEXT"
+        escaped_col = col_name.replace('"', '""')
+        col_defs.append(f'"{escaped_col}" {sql_type}')
+
+    escaped_tbl = table_name.replace('"', '""')
+    placeholders = ",".join(["?"] * len(out_df.columns))
+
+    conn = sqlite3.connect(output_path)
+    try:
+        cur = conn.cursor()
+        if if_exists == "replace":
+            cur.execute(f'DROP TABLE IF EXISTS "{escaped_tbl}"')
+        cur.execute(f'CREATE TABLE IF NOT EXISTS "{escaped_tbl}" ({", ".join(col_defs)})')
+        cur.executemany(
+            f'INSERT INTO "{escaped_tbl}" VALUES ({placeholders})',
+            out_df.iter_rows(),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _write_polars_output(
+    df,
+    output_path,
+    output_format,
+    *,
+    table_name="data",
+    compression="zstd",
+    if_exists="replace",
+):
+    """Write a Polars DataFrame to Parquet, Arrow IPC/Feather, DuckDB, SQLite, CSV, or NDJSON."""
+    output_path = str(output_path)
+
+    if output_format == "parquet":
+        df.write_parquet(output_path, compression=compression)
+    elif output_format == "ipc":
+        ipc_comp = compression if compression in ("uncompressed", "lz4", "zstd") else "zstd"
+        df.write_ipc(output_path, compression=ipc_comp)
+    elif output_format == "csv":
+        df.write_csv(output_path)
+    elif output_format == "ndjson":
+        df.write_ndjson(output_path)
+    elif output_format == "sqlite":
+        _write_polars_sqlite(df, output_path, table_name, if_exists=if_exists)
+    elif output_format == "duckdb":
+        duckdb = _import_duckdb()
+        escaped_tbl = table_name.replace('"', '""')
+        conn = duckdb.connect(output_path)
+        try:
+            if if_exists == "append":
+                conn.execute(
+                    f'CREATE TABLE IF NOT EXISTS "{escaped_tbl}" AS SELECT * FROM df LIMIT 0'
+                )
+                conn.execute(f'INSERT INTO "{escaped_tbl}" SELECT * FROM df')
+            else:
+                conn.execute(f'CREATE OR REPLACE TABLE "{escaped_tbl}" AS SELECT * FROM df')
+        finally:
+            conn.close()
+    else:
+        raise ValueError(f"Unsupported output_format: {output_format!r}")
+
+    return output_path
+
+
+def tob3_to_polars(input_path, *, parse_timestamps=True, nan_to_null=True):
+    """Parse a TOB3 binary file directly into a Polars DataFrame.
+
+    Args:
+        input_path: Path to the TOB3 .dat file.
+        parse_timestamps: If True (default), ``TIMESTAMP`` has dtype
+            ``pl.Datetime("us")``; if False, formatted TOA5 strings.
+        nan_to_null: If True (default), convert IEEE NaN/Inf sentinels to
+            Polars ``null`` values for clean Parquet/DuckDB/SQL aggregations.
+
+    Returns:
+        polars.DataFrame with columns: TIMESTAMP, RECORD, and all TOB3 fields.
+    """
+    pl = _import_polars()
+
+    with open(input_path, "rb") as f:
+        file_data = f.read()
+
+    hdr = parse_header(file_data)
+    valid_frames = _scan_valid_frames(file_data, hdr)
+    field_names = hdr["field_names"]
+    schema = _compile_record_schema(hdr["field_types"])
+    kinds = schema["kinds"]
+
+    def _polars_dtype(kind):
+        if kind == _KIND_FLOAT4:
+            return pl.Float32
+        if kind == _KIND_FLOAT8:
+            return pl.Float64
+        if kind == _KIND_ASCII:
+            return pl.String
+        return pl.Int64
+
+    if not valid_frames:
+        ts_dtype = pl.Datetime("us") if parse_timestamps else pl.String
+        empty_schema = {"TIMESTAMP": ts_dtype, "RECORD": pl.Int64}
+        for name, kind in zip(field_names, kinds):
+            empty_schema[name] = _polars_dtype(kind)
+        return pl.DataFrame(schema=empty_schema)
+
+    record_size = hdr["record_size"]
+    records_per_frame = hdr["records_per_frame"]
+    unpack_rec = schema["struct"].unpack_from
+    time_res = hdr["time_resolution"]
+    ticks_per_sec = _TICKS_PER_SEC.get(time_res, 10_000)
+    us_per_tick = _US_PER_TICK.get(time_res, 100)
+    interval_sec = _get_interval_seconds(hdr["lines"][1][1])
+
+    total_records = len(valid_frames) * records_per_frame
+    recnos = [0] * total_records
+    raw_rows = [None] * total_records
+
+    if parse_timestamps:
+        ts_us = [0] * total_records
+        epoch_unix_us = _CSI_EPOCH_UNIX_US
+        if records_per_frame == 1:
+            for idx, (recno, fstart, sec, subsec) in enumerate(valid_frames):
+                ts_us[idx] = sec * 1_000_000 + subsec * us_per_tick + epoch_unix_us
+                recnos[idx] = recno
+                raw_rows[idx] = unpack_rec(file_data, fstart + 12)
+        else:
+            idx = 0
+            for base_recno, fstart, sec, subsec in valid_frames:
+                base_ticks = sec * ticks_per_sec + subsec if interval_sec is not None else 0
+                for rec_idx in range(records_per_frame):
+                    if rec_idx == 0 or interval_sec is None:
+                        rec_sec, rec_subsec = sec, subsec
+                    else:
+                        total_ticks = base_ticks + round(rec_idx * interval_sec * ticks_per_sec)
+                        rec_sec, rec_subsec = divmod(total_ticks, ticks_per_sec)
+                    ts_us[idx] = rec_sec * 1_000_000 + rec_subsec * us_per_tick + epoch_unix_us
+                    recnos[idx] = base_recno + rec_idx
+                    raw_rows[idx] = unpack_rec(file_data, fstart + 12 + rec_idx * record_size)
+                    idx += 1
+        ts_series = pl.Series("TIMESTAMP", ts_us, dtype=pl.Int64).cast(pl.Datetime("us"))
+    else:
+        timestamps = [None] * total_records
+        epoch = CSI_EPOCH
+        td = timedelta
+        subsec_cache = {0: ""}
+        last_sec = -1
+        last_sec_str = ""
+        if records_per_frame == 1:
+            for idx, (recno, fstart, sec, subsec) in enumerate(valid_frames):
+                if sec != last_sec:
+                    last_sec = sec
+                    last_sec_str = (epoch + td(seconds=sec)).isoformat(" ")
+                if subsec:
+                    fstr = subsec_cache.get(subsec)
+                    if fstr is None:
+                        fstr = _format_subsec(subsec, ticks_per_sec)
+                        subsec_cache[subsec] = fstr
+                    timestamps[idx] = last_sec_str + fstr
+                else:
+                    timestamps[idx] = last_sec_str
+                recnos[idx] = recno
+                raw_rows[idx] = unpack_rec(file_data, fstart + 12)
+        else:
+            idx = 0
+            for base_recno, fstart, sec, subsec in valid_frames:
+                base_ticks = sec * ticks_per_sec + subsec if interval_sec is not None else 0
+                for rec_idx in range(records_per_frame):
+                    if rec_idx == 0 or interval_sec is None:
+                        rec_sec, rec_subsec = sec, subsec
+                    else:
+                        total_ticks = base_ticks + round(rec_idx * interval_sec * ticks_per_sec)
+                        rec_sec, rec_subsec = divmod(total_ticks, ticks_per_sec)
+                    if rec_sec != last_sec:
+                        last_sec = rec_sec
+                        last_sec_str = (epoch + td(seconds=rec_sec)).isoformat(" ")
+                    if rec_subsec:
+                        fstr = subsec_cache.get(rec_subsec)
+                        if fstr is None:
+                            fstr = _format_subsec(rec_subsec, ticks_per_sec)
+                            subsec_cache[rec_subsec] = fstr
+                        timestamps[idx] = last_sec_str + fstr
+                    else:
+                        timestamps[idx] = last_sec_str
+                    recnos[idx] = base_recno + rec_idx
+                    raw_rows[idx] = unpack_rec(file_data, fstart + 12 + rec_idx * record_size)
+                    idx += 1
+        ts_series = pl.Series("TIMESTAMP", timestamps, dtype=pl.String)
+
+    cols = list(zip(*raw_rows))
+    isinf = math.isinf
+    series_list = [ts_series, pl.Series("RECORD", recnos, dtype=pl.Int64)]
+
+    for name, col, kind in zip(field_names, cols, kinds):
+        if kind == _KIND_FLOAT4 or kind == _KIND_FLOAT8:
+            dtype = pl.Float32 if kind == _KIND_FLOAT4 else pl.Float64
+            if any(isinf(v) for v in col):
+                col = [None if isinf(v) else v for v in col]
+            s = pl.Series(name, col, dtype=dtype)
+            if nan_to_null:
+                s = s.fill_nan(None)
+            series_list.append(s)
+        elif kind == _KIND_INT4:
+            if -2147483648 in col:
+                col = [None if v == -2147483648 else v for v in col]
+            series_list.append(pl.Series(name, col, dtype=pl.Int64))
+        elif kind == _KIND_INT2:
+            if -32768 in col:
+                col = [None if v == -32768 else v for v in col]
+            series_list.append(pl.Series(name, col, dtype=pl.Int64))
+        elif kind == _KIND_ASCII:
+            col = [v.split(b"\x00", 1)[0].decode("ascii", errors="replace") for v in col]
+            series_list.append(pl.Series(name, col, dtype=pl.String))
+        else:
+            series_list.append(pl.Series(name, col, dtype=pl.Int64))
+
+    return pl.DataFrame(series_list)
+
+
+def convert_tob3(
+    input_path,
+    output_path=None,
+    output_format=None,
+    *,
+    table_name=None,
+    compression="zstd",
+    parse_timestamps=True,
+    verbose=True,
+):
+    """Convert a single TOB3 file to TOA5, Parquet, Arrow IPC/Feather, DuckDB, SQLite, CSV, or NDJSON.
+
+    Args:
+        input_path: Path to the TOB3 .dat file.
+        output_path: Destination file path. If None, auto-generated from input_path and output_format.
+        output_format: Target format (``"toa5"``, ``"parquet"``, ``"ipc"``/``"feather"``/``"arrow"``,
+            ``"duckdb"``, ``"sqlite"``, ``"csv"``, ``"ndjson"``/``"jsonl"``). Inferred from
+            ``output_path`` extension when None (defaults to ``"toa5"`` if both are None).
+        table_name: Table name for DuckDB/SQLite outputs (defaults to TOB3 table name).
+        compression: Compression codec for Parquet/IPC (default ``"zstd"``).
+        parse_timestamps: Store native ``Datetime("us")`` timestamps in binary formats (default True).
+        verbose: Print progress info.
+
+    Returns:
+        Path to the output file (str), or None if no valid records were found for TOA5.
+    """
+    fmt = _resolve_output_format(output_path, output_format, allow_toa5=True)
+    if fmt == "toa5":
+        return convert_tob3_to_toa5(input_path, output_path=output_path, verbose=verbose)
+
+    if output_path is None:
+        stem = os.path.splitext(str(input_path))[0]
+        output_path = stem + _FORMAT_DEFAULT_EXT[fmt]
+
+    df = tob3_to_polars(input_path, parse_timestamps=parse_timestamps)
+    tbl = table_name
+    if tbl is None and fmt in ("duckdb", "sqlite"):
+        tbl = _read_header_from_file(input_path)["table_name"] or "data"
+
+    out = _write_polars_output(
+        df,
+        output_path,
+        fmt,
+        table_name=tbl or "data",
+        compression=compression,
+    )
+    if verbose:
+        print(f"  Output ({fmt}, {len(df)} records): {out}")
+    return out
+
+
+def tob3_to_duckdb(
+    input_path,
+    db_path=":memory:",
+    table_name=None,
+    *,
+    if_exists="replace",
+    deduplicate=True,
+    parse_timestamps=True,
+    verbose=True,
+):
+    """Load one or more TOB3 files directly into a DuckDB database via Polars (zero-copy Arrow).
+
+    Args:
+        input_path: Single TOB3 file path, directory of TOB3 files, or list/tuple of paths.
+        db_path: Path to a ``.duckdb`` file, or ``":memory:"`` for an in-memory database.
+        table_name: Target DuckDB table name (defaults to the TOB3 table name from the first file).
+        if_exists: ``"replace"`` (default) or ``"append"``.
+        deduplicate: Remove duplicate ``RECORD`` values when loading multiple files (default True).
+        parse_timestamps: Store native ``TIMESTAMP`` values (default True).
+        verbose: Print progress info.
+
+    Returns:
+        Open ``duckdb.DuckDBPyConnection`` when ``db_path == ":memory:"``, otherwise ``str(db_path)``.
+    """
+    pl = _import_polars()
+    duckdb = _import_duckdb()
+
+    if isinstance(input_path, (list, tuple)):
+        files = list(input_path)
+    else:
+        files = find_tob3_files(input_path)
+
+    if not files:
+        raise ValueError(f"No TOB3 files found in {input_path!r}")
+
+    frames = []
+    detected_table = None
+    reference_columns = None
+    for i, fpath in enumerate(files):
+        if verbose:
+            print(f"  Reading [{i+1}/{len(files)}]: {os.path.basename(fpath)}")
+        df = tob3_to_polars(fpath, parse_timestamps=parse_timestamps)
+        if reference_columns is None:
+            reference_columns = df.columns
+            detected_table = _read_header_from_file(fpath)["table_name"]
+        elif df.columns != reference_columns:
+            raise ValueError(
+                f"Schema mismatch: {fpath!r} has columns {df.columns} "
+                f"but expected {reference_columns}"
+            )
+        frames.append(df)
+
+    combined = frames[0] if len(frames) == 1 else pl.concat(frames, how="vertical")
+    if deduplicate and len(frames) > 1:
+        combined = combined.unique(subset=["RECORD"], keep="last", maintain_order=True)
+    combined = combined.sort("TIMESTAMP")
+
+    tbl = (table_name or detected_table or "data").replace('"', '""')
+    conn = duckdb.connect(str(db_path))
+    if if_exists == "append":
+        conn.execute(f'CREATE TABLE IF NOT EXISTS "{tbl}" AS SELECT * FROM combined LIMIT 0')
+        conn.execute(f'INSERT INTO "{tbl}" SELECT * FROM combined')
+    else:
+        conn.execute(f'CREATE OR REPLACE TABLE "{tbl}" AS SELECT * FROM combined')
+
+    if str(db_path) == ":memory:":
+        return conn
+
+    conn.close()
+    if verbose:
+        print(f"  Output (duckdb, table={tbl}, {len(combined)} records): {db_path}")
+    return str(db_path)
+
+
+def combine_tob3_files(
+    input_path,
+    output_path,
+    output_format=None,
+    table_name=None,
+    deduplicate=True,
+    verbose=True,
+    *,
+    compression="zstd",
+    parse_timestamps=True,
+):
+    """Combine multiple TOB3 files into a single Parquet, Arrow IPC/Feather, DuckDB, SQLite, CSV, or NDJSON file.
+
+    Uses Polars internally for fast columnar concatenation, deduplication, sorting, and export.
 
     Args:
         input_path: Directory containing TOB3 .dat files, or a list of file paths.
         output_path: Destination file path. Extension is used to infer format when
-            output_format is None: .sqlite/.sqlite3/.db → sqlite, .duckdb → duckdb,
-            .parquet/.pq → parquet.
-        output_format: Explicit format override: "sqlite", "duckdb", or "parquet".
+            output_format is None: ``.parquet``/``.pq`` → parquet, ``.ipc``/``.feather``/``.arrow`` → ipc,
+            ``.duckdb`` → duckdb, ``.sqlite``/``.sqlite3``/``.db`` → sqlite, ``.csv`` → csv,
+            ``.ndjson``/``.jsonl`` → ndjson.
+        output_format: Explicit format override: ``"parquet"``, ``"ipc"`` (or ``"feather"``/``"arrow"``),
+            ``"duckdb"``, ``"sqlite"``, ``"csv"``, or ``"ndjson"`` (or ``"jsonl"``).
         table_name: Table name for sqlite/duckdb outputs. Defaults to the TOB3 table name
-            from the first file; falls back to "data" if files have mixed table names.
+            from the first file; falls back to ``"data"``.
         deduplicate: Remove rows with duplicate RECORD numbers (keeps last seen). Default True.
         verbose: Print progress info. Default True.
+        compression: Compression codec for Parquet/IPC outputs (default ``"zstd"``).
+        parse_timestamps: Store native ``Datetime("us")`` timestamps (default True).
 
     Returns:
         Path to the output file (str).
@@ -871,7 +1366,7 @@ def combine_tob3_files(input_path, output_path, output_format=None, table_name=N
             have incompatible schemas.
         ImportError: If duckdb is not installed when output_format="duckdb".
     """
-    import pandas as pd
+    pl = _import_polars()
 
     # Collect files
     if isinstance(input_path, (list, tuple)):
@@ -883,33 +1378,12 @@ def combine_tob3_files(input_path, output_path, output_format=None, table_name=N
         raise ValueError(f"No TOB3 files found in {input_path!r}")
 
     # Determine output format
-    if output_format is None:
-        ext = os.path.splitext(output_path)[1].lower()
-        if ext in (".sqlite", ".sqlite3", ".db"):
-            output_format = "sqlite"
-        elif ext == ".duckdb":
-            output_format = "duckdb"
-        elif ext in (".parquet", ".pq"):
-            output_format = "parquet"
-        else:
-            raise ValueError(
-                f"Cannot infer output format from extension {ext!r}. "
-                "Set output_format to 'sqlite', 'duckdb', or 'parquet'."
-            )
-
-    output_format = output_format.lower()
-    if output_format not in ("sqlite", "duckdb", "parquet"):
-        raise ValueError(f"Unknown output_format {output_format!r}; use 'sqlite', 'duckdb', or 'parquet'")
+    output_format = _resolve_output_format(output_path, output_format, allow_toa5=False)
 
     if output_format == "duckdb":
-        try:
-            import duckdb
-        except ImportError as exc:
-            raise ImportError(
-                "duckdb is required for DuckDB output. Install it with: pip install duckdb"
-            ) from exc
+        _import_duckdb()
 
-    # Read and combine all files
+    # Read and combine all files via Polars
     frames = []
     detected_table = None
     reference_columns = None
@@ -918,27 +1392,18 @@ def combine_tob3_files(input_path, output_path, output_format=None, table_name=N
         if verbose:
             print(f"  Reading [{i+1}/{len(files)}]: {os.path.basename(fpath)}")
         try:
-            df = tob3_to_dataframe(fpath)
+            df = tob3_to_polars(fpath, parse_timestamps=parse_timestamps)
         except Exception as exc:
             if verbose:
                 print(f"    WARNING: skipping {fpath!r} — {exc}")
             continue
 
         if reference_columns is None:
-            reference_columns = list(df.columns)
-            # Detect table name from header without re-reading the entire file
-            with open(fpath, "rb") as fh:
-                buf = fh.read(8192)
-                while buf.count(b"\r\n") < 6:
-                    more = fh.read(8192)
-                    if not more:
-                        break
-                    buf += more
-            hdr = parse_header(buf)
-            detected_table = hdr["table_name"]
-        elif list(df.columns) != reference_columns:
+            reference_columns = df.columns
+            detected_table = _read_header_from_file(fpath)["table_name"]
+        elif df.columns != reference_columns:
             raise ValueError(
-                f"Schema mismatch: {fpath!r} has columns {list(df.columns)} "
+                f"Schema mismatch: {fpath!r} has columns {df.columns} "
                 f"but expected {reference_columns}"
             )
 
@@ -947,40 +1412,24 @@ def combine_tob3_files(input_path, output_path, output_format=None, table_name=N
     if not frames:
         raise ValueError("No valid records could be read from any TOB3 file.")
 
-    combined = pd.concat(frames, ignore_index=True)
+    combined = frames[0] if len(frames) == 1 else pl.concat(frames, how="vertical")
 
     if deduplicate:
-        combined = combined.drop_duplicates(subset=["RECORD"], keep="last")
+        combined = combined.unique(subset=["RECORD"], keep="last", maintain_order=True)
 
-    combined = combined.sort_values("TIMESTAMP").reset_index(drop=True)
+    combined = combined.sort("TIMESTAMP")
 
     if verbose:
         print(f"  Total records after combining: {len(combined)}")
 
-    # Resolve table name
     tbl = table_name or detected_table or "data"
-
-    # Write output
-    output_path = str(output_path)
-
-    if output_format == "sqlite":
-        import sqlite3
-        conn = sqlite3.connect(output_path)
-        try:
-            combined.to_sql(tbl, conn, if_exists="replace", index=False)
-            conn.commit()
-        finally:
-            conn.close()
-
-    elif output_format == "duckdb":
-        conn = duckdb.connect(output_path)
-        try:
-            conn.execute(f'CREATE OR REPLACE TABLE "{tbl}" AS SELECT * FROM combined')
-        finally:
-            conn.close()
-
-    elif output_format == "parquet":
-        combined.to_parquet(output_path, index=False)
+    output_path = _write_polars_output(
+        combined,
+        output_path,
+        output_format,
+        table_name=tbl,
+        compression=compression,
+    )
 
     if verbose:
         print(f"  Output ({output_format}): {output_path}")
@@ -989,20 +1438,62 @@ def combine_tob3_files(input_path, output_path, output_format=None, table_name=N
 
 
 def main():
-    if len(sys.argv) < 2:
-        print("Usage: python tob3_to_toa5.py <input.dat> [output.dat]")
-        print("       python tob3_to_toa5.py <directory>")
-        print("       python tob3_to_toa5.py *.dat")
-        sys.exit(1)
+    import argparse
 
-    args = sys.argv[1:]
+    parser = argparse.ArgumentParser(
+        description="Convert Campbell Scientific TOB3 binary files to TOA5, Parquet, Arrow IPC, DuckDB, SQLite, CSV, or NDJSON.",
+    )
+    parser.add_argument(
+        "inputs",
+        nargs="+",
+        help="Input TOB3 file(s), directory, or glob pattern (optionally followed by an explicit output path for single-file conversion).",
+    )
+    parser.add_argument(
+        "-f",
+        "--format",
+        dest="output_format",
+        default=None,
+        help="Output format: toa5, parquet, ipc/feather/arrow, duckdb, sqlite, csv, ndjson.",
+    )
+    parser.add_argument(
+        "-o",
+        "--output",
+        dest="output_path",
+        default=None,
+        help="Explicit output file path.",
+    )
+    parser.add_argument(
+        "--combine",
+        action="store_true",
+        help="Combine all matched TOB3 files into a single output file (requires -o/--output).",
+    )
+    parser.add_argument(
+        "--compression",
+        default="zstd",
+        help="Compression codec for Parquet/IPC (default: zstd).",
+    )
+    parser.add_argument(
+        "--table",
+        dest="table_name",
+        default=None,
+        help="Table name for DuckDB/SQLite outputs.",
+    )
 
-    # Collect all input files
+    parsed = parser.parse_args()
+    args = parsed.inputs
+    output_path = parsed.output_path
+    output_format = parsed.output_format
+
+    # Collect all input files (preserving legacy 2-positional-arg `input output` syntax)
     input_files = []
-    output_path = None
-
-    if len(args) == 2 and not glob.has_magic(args[1]) and not os.path.isdir(args[1]):
-        # Single file with explicit output
+    if (
+        output_path is None
+        and not parsed.combine
+        and len(args) == 2
+        and not glob.has_magic(args[1])
+        and not os.path.isdir(args[1])
+        and not os.path.isfile(args[1])
+    ):
         input_files = find_tob3_files(args[0])
         output_path = args[1]
     else:
@@ -1010,8 +1501,6 @@ def main():
             if glob.has_magic(arg):
                 for match in glob.glob(arg):
                     input_files.extend(find_tob3_files(match))
-            elif os.path.isdir(arg):
-                input_files.extend(find_tob3_files(arg))
             else:
                 input_files.extend(find_tob3_files(arg))
 
@@ -1019,10 +1508,29 @@ def main():
         print("No TOB3 files found.")
         sys.exit(1)
 
+    if parsed.combine:
+        if not output_path:
+            parser.error("--combine requires -o/--output to specify the destination file.")
+        result = combine_tob3_files(
+            input_files,
+            output_path,
+            output_format=output_format,
+            table_name=parsed.table_name,
+            compression=parsed.compression,
+        )
+        print(f"  Done: {result}")
+        return
+
     for i, input_file in enumerate(input_files):
         print(f"\nConverting [{i+1}/{len(input_files)}]: {input_file}")
         out = output_path if len(input_files) == 1 else None
-        result = convert_tob3_to_toa5(input_file, out)
+        result = convert_tob3(
+            input_file,
+            output_path=out,
+            output_format=output_format,
+            table_name=parsed.table_name,
+            compression=parsed.compression,
+        )
         if result:
             print(f"  Done: {result}")
 
