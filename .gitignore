@@ -3,3 +3,5 @@
 __pycache__/
 *.egg-info/
 .venv
+/example/21313_Time_Series_12.dat
+/example/21313_Time_Series_13.dat

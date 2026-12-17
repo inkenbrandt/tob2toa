@@ -324,3 +324,64 @@ def test_combine_tob3_files_list_input(tmp_path):
     import pandas as pd
     df = pd.read_parquet(str(out))
     assert len(df) == 12
+
+
+def test_wrapped_ring_buffer_multirecord_and_sentinels(tmp_path):
+    """Verify ring-buffer wrap sorting, SecMsec multi-record timestamps, LONG, and NaN sentinels."""
+    from datetime import datetime
+
+    base_sec = int((datetime(2023, 1, 1) - datetime(1990, 1, 1)).total_seconds())
+    header_text = (
+        '"TOB3","St1","CR6","1","OS","Prog","1","2023-01-01 00:00:00"\r\n'
+        '"Tbl","500 MSEC",64,100,42,"SecMsec","","",""\r\n'
+        '"F4","L4","I2","S6"\r\n'
+        '"u","u","u","u"\r\n'
+        '"Smp","Smp","Smp","Smp"\r\n'
+        '"IEEE4B","LONG","INT2","ASCII(6)"\r\n'
+    ).encode("ascii")
+
+    # Record size = 4 + 4 + 2 + 6 = 16 bytes; 48 bytes data -> 3 records/frame.
+    rec_pack = struct.Struct(">fih6s").pack
+    # Frame 0 holds later records (4..6), Frame 1 holds earlier records (1..3)
+    f0_data = (
+        rec_pack(float("nan"), -2147483648, -32768, b"hi\x00\x00\x00\x00")
+        + rec_pack(float("inf"), 10, 20, b"ok\x00\x00\x00\x00")
+        + rec_pack(1.5, -5, -3, b"abcdef")
+    )
+    f0 = struct.pack("<III", base_sec + 2, 0, 4) + f0_data + struct.pack("<HH", 0, 42)
+    f1_data = (
+        rec_pack(0.0, 1, 2, b"a\x00\x00\x00\x00\x00")
+        + rec_pack(-0.5, 3, 4, b"b\x00\x00\x00\x00\x00")
+        + rec_pack(2.25, 5, 6, b"c\x00\x00\x00\x00\x00")
+    )
+    f1 = struct.pack("<III", base_sec, 500, 1) + f1_data + struct.pack("<HH", 0, 42)
+    f_bad = struct.pack("<III", base_sec + 99, 0, 99) + b"\x00" * 48 + struct.pack("<HH", 0, 999)
+
+    in_file = tmp_path / "wrapped.dat"
+    in_file.write_bytes(header_text + f0 + f_bad + f1)
+    out_file = tmp_path / "wrapped_out.dat"
+
+    convert_tob3_to_toa5(str(in_file), str(out_file), verbose=False)
+    lines = out_file.read_text().splitlines()
+    assert lines[4] == '"2023-01-01 00:00:00.5",1,0,1,2,"a"'
+    assert lines[5] == '"2023-01-01 00:00:01",2,-0.5,3,4,"b"'
+    assert lines[6] == '"2023-01-01 00:00:01.5",3,2.25,5,6,"c"'
+    assert lines[7] == '"2023-01-01 00:00:02",4,"NAN","NAN","NAN","hi"'
+    assert lines[8] == '"2023-01-01 00:00:02.5",5,"NAN",10,20,"ok"'
+    assert lines[9] == '"2023-01-01 00:00:03",6,1.5,-5,-3,"abcdef"'
+
+    df = tob3_to_dataframe(str(in_file))
+    assert list(df["RECORD"]) == [1, 2, 3, 4, 5, 6]
+    assert list(df["TIMESTAMP"]) == [
+        "2023-01-01 00:00:00.5",
+        "2023-01-01 00:00:01",
+        "2023-01-01 00:00:01.5",
+        "2023-01-01 00:00:02",
+        "2023-01-01 00:00:02.5",
+        "2023-01-01 00:00:03",
+    ]
+    assert math.isnan(df.iloc[3]["F4"])
+    assert math.isnan(df.iloc[4]["F4"])
+    assert math.isnan(df.iloc[3]["L4"])
+    assert math.isnan(df.iloc[3]["I2"])
+    assert df.iloc[5]["S6"] == "abcdef"
